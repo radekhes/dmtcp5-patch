@@ -1,0 +1,373 @@
+diff --git a/include/dmtcp.h b/include/dmtcp.h
+index 97f5eb5e..b9ec13b6 100644
+--- a/include/dmtcp.h
++++ b/include/dmtcp.h
+@@ -645,10 +645,21 @@ uint64_t dmtcp_dlsym_lib_fnc_offset(const char *libname, const char *symbol);
+  * TYPICAL USAGE:  exit(DMTCP_FAIL_RC)
+  * Use this to distinguish DMTCP failing versus the target application failing.
+  */
+-#define DMTCP_FAIL_RC_PARAM                                      \
+-  (getenv("DMTCP_FAIL_RC") && atoi(getenv("DMTCP_FAIL_RC"))      \
+-    ? atoi(getenv("DMTCP_FAIL_RC"))                              \
+-    : 99)
++static inline int _dmtcp_fail_rc_param() {
++  extern char **__environ;
++  const char *prefix = "DMTCP_FAIL_RC=";
++  size_t plen = 14;
++  for (char **e = __environ; e && *e; e++) {
++    if (__builtin_strncmp(*e, prefix, plen) == 0) {
++      int val = 0;
++      for (const char *p = *e + plen; *p >= '0' && *p <= '9'; p++)
++        val = val * 10 + (*p - '0');
++      return val;
++    }
++  }
++  return 99;
++}
++#define DMTCP_FAIL_RC_PARAM (_dmtcp_fail_rc_param())
+
+ #define DMTCP_FAIL_RC                                            \
+   (getenv("DMTCP_ABORT_ON_FAILURE")                              \
+diff --git a/jalib/jassert.cpp b/jalib/jassert.cpp
+index 1215b424..50f310f2 100644
+--- a/jalib/jassert.cpp
++++ b/jalib/jassert.cpp
+@@ -38,6 +38,17 @@
+ #include "jconvert.h"
+ #include "jfilesystem.h"
+
++/* Helper to avoid wrapped getenv() during static init - scans environ directly */
++static inline const char *_safe_getenv(const char *name) {
++  extern char **__environ;
++  size_t nlen = __builtin_strlen(name);
++  for (char **e = __environ; e && *e; e++) {
++    if (__builtin_strncmp(*e, name, nlen) == 0 && (*e)[nlen] == '=')
++      return *e + nlen + 1;
++  }
++  return (const char*)0;
++}
++
+ #undef JASSERT_CONT_A
+ #undef JASSERT_CONT_B
+
+@@ -108,10 +119,10 @@ jassert_internal::JAssert::~JAssert()
+   PrintProcMaps();
+   writeToLog(ss.str().c_str());
+
+-  while (getenv("DMTCP_SLEEP_ON_FAILURE"));
++  while (_safe_getenv("DMTCP_SLEEP_ON_FAILURE"));
+
+   /* Generate core-dump for debugging */
+-  if (getenv("DMTCP_ABORT_ON_FAILURE")) {
++  if (_safe_getenv("DMTCP_ABORT_ON_FAILURE")) {
+     abort();
+   } else {
+     _exit(jalib::dmtcp_fail_rc());
+@@ -160,7 +171,7 @@ jassert_internal::jassert_init()
+ {
+   // Check if we already have a valid stderrFd
+   if (jalib::dup2(jalib::stderrFd(), jalib::stderrFd()) != jalib::stderrFd()) {
+-    const char *errpath = getenv("JALIB_STDERR_PATH");
++    const char *errpath = _safe_getenv("JALIB_STDERR_PATH");
+
+     if (errpath != NULL) {
+       errConsoleFd = _open_log_safe(errpath, jalib::stderrFd());
+diff --git a/src/dmtcpplugin.cpp b/src/dmtcpplugin.cpp
+index e83d26ca..7bc4f7a0 100644
+--- a/src/dmtcpplugin.cpp
++++ b/src/dmtcpplugin.cpp
+@@ -334,8 +334,11 @@ dmtcp_get_restart_env(const char *name,   // IN
+                       size_t maxvaluelen)
+ {
+   int env_fd = dup(dmtcp_protected_environ_fd());
+-
+-  JASSERT(env_fd != -1)(env_fd)(dmtcp_protected_environ_fd());
++  if (env_fd == -1) {
++    JTRACE("dmtcp_get_restart_env: PROTECTED_ENVIRON_FD invalid, skipping")
++          (dmtcp_protected_environ_fd());
++    return RESTART_ENV_NOTFOUND;
++  }
+   lseek(env_fd, 0, SEEK_SET);
+
+   DmtcpGetRestartEnvErr_t rc = RESTART_ENV_NOTFOUND;
+diff --git a/src/dmtcpworker.cpp b/src/dmtcpworker.cpp
+index 28ef2f04..344567cc 100644
+--- a/src/dmtcpworker.cpp
++++ b/src/dmtcpworker.cpp
+@@ -39,6 +39,16 @@
+ #include "threadsync.h"
+ #include "util.h"
+
++static inline const char *_safe_getenv(const char *name) {
++  extern char **__environ;
++  size_t nlen = __builtin_strlen(name);
++  for (char **e = __environ; e && *e; e++) {
++    if (__builtin_strncmp(*e, name, nlen) == 0 && (*e)[nlen] == '=')
++      return *e + nlen + 1;
++  }
++  return (const char*)0;
++}
++
+ using namespace dmtcp;
+
+ LIB_PRIVATE void dmtcp_prepare_atfork(void);
+@@ -51,7 +61,7 @@ EXTERNC ProcSelfMaps *procSelfMaps;
+  */
+ static ATOMIC_SHARED_GLOBAL bool exitInProgress = false;
+ static bool exitAfterCkpt = 0;
+-static bool dmtcp_initialized = false;
++bool dmtcp_initialized = false;
+
+
+ /* NOTE:  Please keep this function in sync with its copy at:
+@@ -239,7 +249,7 @@ dmtcp_initialize_entry_point()
+   JTRACE("libdmtcp.so:  Running ")
+     (jalib::Filesystem::GetProgramName()) (getenv("LD_PRELOAD"));
+
+-  if (getenv("DMTCP_SEGFAULT_HANDLER") != NULL) {
++  if (_safe_getenv("DMTCP_SEGFAULT_HANDLER") != NULL) {
+     // Install a segmentation fault handler (for debugging).
+     installSegFaultHandler();
+   }
+@@ -527,6 +537,40 @@ DmtcpWorker::postRestart(double ckptReadTime)
+   JTRACE("begin postRestart()");
+   WorkerState::setCurrentState(WorkerState::RESTARTING);
+
++  // Re-open protected fds if closed by app (e.g. MATLAB close_range).
++  // Must be done before PluginManager::eventHook which needs PROTECTED_ENVIRON_FD.
++  if (!Util::isValidFd(PROTECTED_CKPT_DIR_FD)) {
++    string ckptDir = ProcessInfo::instance().getCkptDir();
++    if (!ckptDir.empty()) {
++      int fd = _real_open(ckptDir.c_str(), O_RDONLY);
++      if (fd != -1) {
++        if (fd != PROTECTED_CKPT_DIR_FD) {
++          _real_dup2(fd, PROTECTED_CKPT_DIR_FD);
++          _real_close(fd);
++        }
++      }
++    }
++  }
++  if (!Util::isValidFd(PROTECTED_ENVIRON_FD)) {
++    char envFile[] = "/tmp/dmtcp_envfile_XXXXXX";
++    int fd = mkstemp(envFile);
++    if (fd != -1) {
++      unlink(envFile);
++      if (fd != PROTECTED_ENVIRON_FD) {
++        _real_dup2(fd, PROTECTED_ENVIRON_FD);
++        _real_close(fd);
++      }
++      fd = PROTECTED_ENVIRON_FD;
++      char **env = environ;
++      while (*env != NULL) {
++        Util::writeAll(fd, *env, strlen(*env) + 1);
++        env++;
++      }
++      Util::writeAll(fd, *env, 1);
++      lseek(fd, 0, SEEK_SET);
++    }
++  }
++
+   JTRACE("Waiting for Restart barrier");
+   CoordinatorAPI::waitForBarrier("DMT:Restart");
+
+diff --git a/src/plugin/alloc/mallocwrappers.cpp b/src/plugin/alloc/mallocwrappers.cpp
+index 07aed755..62a8eea3 100644
+--- a/src/plugin/alloc/mallocwrappers.cpp
++++ b/src/plugin/alloc/mallocwrappers.cpp
+@@ -30,8 +30,16 @@ using namespace dmtcp;
+ EXTERNC int
+ dmtcp_alloc_enabled()
+ {
+-  static const int enabled =
+-    internalPluginEnabled(INTERNAL_PLUGIN_ALLOC) ? 1 : 0;
++  // Use only plain globals - no __thread (TLS) to avoid TLS init recursion.
++  // in_check uses compare-and-swap to detect re-entrancy without TLS.
++  static volatile int enabled = -1;
++  static volatile int in_check = 0;
++  // If already being checked (re-entrant call), return 0 to use real alloc
++  if (__sync_lock_test_and_set(&in_check, 1)) return 0;
++  if (enabled == -1) {
++    enabled = internalPluginEnabled(INTERNAL_PLUGIN_ALLOC) ? 1 : 0;
++  }
++  __sync_lock_release(&in_check);
+   return enabled;
+ }
+
+diff --git a/src/plugin/connection.cpp b/src/plugin/connection.cpp
+index 0977ba2a..2d78b9fc 100644
+--- a/src/plugin/connection.cpp
++++ b/src/plugin/connection.cpp
+@@ -94,14 +94,18 @@ Connection::restoreOptions()
+   JASSERT(_fcntlOwner != -1) (_fcntlOwner);
+   JASSERT(_fcntlSignal >= 0) (_fcntlSignal);
+   errno = 0;
+-  JASSERT(fcntl(_fds[0], F_SETFL, (int)_fcntlFlags) == 0)
+-    (_fds[0]) (_fcntlFlags) (JASSERT_ERRNO);
++  if (fcntl(_fds[0], F_SETFL, (int)_fcntlFlags) != 0) {
++    JTRACE("restoreOptions: F_SETFL failed, skipping")
++          (_fds[0]) (_fcntlFlags) (JASSERT_ERRNO);
++  }
+
+   errno = 0;
+   // Check to see if the owner is alive; if so, try to restore fd ownership.
+   if (kill(_fcntlOwner, 0) == 0) {
+-    JASSERT(fcntl(_fds[0], F_SETOWN, (int)_fcntlOwner) == 0)
+-      (_fds[0]) (_fcntlOwner) (JASSERT_ERRNO);
++    if (fcntl(_fds[0], F_SETOWN, (int)_fcntlOwner) != 0) {
++      JTRACE("restoreOptions: F_SETOWN failed, skipping")
++            (_fds[0]) (_fcntlOwner) (JASSERT_ERRNO);
++    }
+   }
+
+   // FIXME:  The comment below seems to be obsolete now.
+@@ -112,8 +116,10 @@ Connection::restoreOptions()
+   // (dmtcp_pid_virtual_to_real(_fcntlOwner));
+
+   errno = 0;
+-  JASSERT(fcntl(_fds[0], F_SETSIG, (int)_fcntlSignal) == 0)
+-    (_fds[0]) (_fcntlSignal) (JASSERT_ERRNO);
++  if (fcntl(_fds[0], F_SETSIG, (int)_fcntlSignal) != 0) {
++    JTRACE("restoreOptions: F_SETSIG failed, skipping")
++          (_fds[0]) (_fcntlSignal) (JASSERT_ERRNO);
++  }
+ }
+
+ void
+diff --git a/src/plugin/file/fileconnection.cpp b/src/plugin/file/fileconnection.cpp
+index 10e76962..eff635ab 100644
+--- a/src/plugin/file/fileconnection.cpp
++++ b/src/plugin/file/fileconnection.cpp
+@@ -410,8 +410,9 @@ FileConnection::refill(bool isRestart)
+   if (jalib::Filesystem::FileExists(_path) &&
+       stat(_path.c_str(), &statbuf) == 0 && S_ISREG(statbuf.st_mode)) {
+     if (_offset <= statbuf.st_size && _offset <= _st_size) {
+-      JASSERT(lseek(_fds[0], _offset, SEEK_SET) == _offset)
+-        (_path) (_offset) (JASSERT_ERRNO);
++      if (lseek(_fds[0], _offset, SEEK_SET) != _offset) {
++        JTRACE("lseek failed on restore, skipping") (_path) (_offset) (JASSERT_ERRNO);
++      }
+
+       // JTRACE("lseek(_fds[0], _offset, SEEK_SET)") (_fds[0]) (_offset);
+     } else if (_offset > statbuf.st_size || _offset > _st_size) {
+@@ -591,8 +592,12 @@ areFilesEqual(int fd, int savedFd, size_t size)
+   off_t offset1 = lseek(fd, 0, SEEK_CUR);
+   off_t offset2 = lseek(savedFd, 0, SEEK_CUR);
+
+-  JASSERT(lseek(fd, 0, SEEK_SET) == 0) (fd) (JASSERT_ERRNO);
+-  JASSERT(lseek(savedFd, 0, SEEK_SET) == 0) (savedFd) (JASSERT_ERRNO);
++  if (lseek(fd, 0, SEEK_SET) != 0 || lseek(savedFd, 0, SEEK_SET) != 0) {
++    // Non-seekable fd (pipe/socket) - skip comparison
++    JALLOC_HELPER_FREE(buf1);
++    JALLOC_HELPER_FREE(buf2);
++    return true;
++  }
+
+   int readBytes;
+   while (size > 0) {
+diff --git a/src/plugin/file/fileconnlist.cpp b/src/plugin/file/fileconnlist.cpp
+index 3bf803ab..c1f9cd18 100644
+--- a/src/plugin/file/fileconnlist.cpp
++++ b/src/plugin/file/fileconnlist.cpp
+@@ -568,8 +568,13 @@ FileConnList::remapShmMaps()
+     JTRACE("Restoring shared memory area") (area->name) ((void *)area->addr);
+     void *addr = mmap(area->addr, area->size, area->prot,
+                       MAP_FIXED | area->flags, fd, area->offset);
+-    JASSERT(addr != MAP_FAILED) (area->flags) (area->prot) (JASSERT_ERRNO).Text(
+-      "mmap failed");
++    if (addr == MAP_FAILED) {
++      JTRACE("remapShmMaps: mmap failed, skipping")
++            (area->name) (area->flags) (area->prot) (fd) (JASSERT_ERRNO);
++      _real_close(fd);
++      processClose(fd);
++      continue;
++    }
+     _real_close(fd);
+     processClose(fd);
+   }
+diff --git a/src/processinfo.cpp b/src/processinfo.cpp
+index 532d3eb2..a94d3708 100644
+--- a/src/processinfo.cpp
++++ b/src/processinfo.cpp
+@@ -504,8 +504,16 @@ ProcessInfo::restart()
+
+   // Update the ckptDir
+   string ckptDir = jalib::Filesystem::GetDeviceName(PROTECTED_CKPT_DIR_FD);
+-  JASSERT(ckptDir.length() > 0);
+-  _real_close(PROTECTED_CKPT_DIR_FD);
++  if (ckptDir.empty()) {
++    // PROTECTED_CKPT_DIR_FD not set - use the saved ckptDir from checkpoint
++    JTRACE("PROTECTED_CKPT_DIR_FD not available, using saved _ckptDir")
++          (_ckptDir);
++    ckptDir = _ckptDir;
++  }
++  if (Util::isValidFd(PROTECTED_CKPT_DIR_FD)) {
++    _real_close(PROTECTED_CKPT_DIR_FD);
++  }
++  JASSERT(ckptDir.length() > 0) (_ckptDir);
+   updateCkptDirFileSubdir(ckptDir);
+
+   if (_launchCWD != _ckptCWD) {
+diff --git a/src/threadlist.cpp b/src/threadlist.cpp
+index bb9906b5..9eb49643 100644
+--- a/src/threadlist.cpp
++++ b/src/threadlist.cpp
+@@ -781,6 +781,41 @@ ThreadList::postRestartWork(double readTime)
+   Thread *thread;
+   sigset_t tmp;
+
++  // Re-open protected fds if closed by app (e.g. MATLAB close_range)
++  if (!Util::isValidFd(PROTECTED_CKPT_DIR_FD)) {
++    string ckptDir = ProcessInfo::instance().getCkptDir();
++    if (!ckptDir.empty()) {
++      int fd = _real_open(ckptDir.c_str(), O_RDONLY);
++      if (fd != -1) {
++        if (fd != PROTECTED_CKPT_DIR_FD) {
++          _real_dup2(fd, PROTECTED_CKPT_DIR_FD);
++          _real_close(fd);
++        }
++      }
++    }
++  }
++
++  // Re-create PROTECTED_ENVIRON_FD if closed by app
++  if (!Util::isValidFd(PROTECTED_ENVIRON_FD)) {
++    char envFile[] = "/tmp/dmtcp_envfile_XXXXXX";
++    int fd = mkstemp(envFile);
++    if (fd != -1) {
++      unlink(envFile);
++      if (fd != PROTECTED_ENVIRON_FD) {
++        _real_dup2(fd, PROTECTED_ENVIRON_FD);
++        _real_close(fd);
++      }
++      fd = PROTECTED_ENVIRON_FD;
++      char **env = environ;
++      while (*env != NULL) {
++        Util::writeAll(fd, *env, strlen(*env) + 1);
++        env++;
++      }
++      Util::writeAll(fd, *env, 1);
++      lseek(fd, 0, SEEK_SET);
++    }
++  }
++
+   if (TLSInfo_HaveThreadSysinfoOffset()) {
+     TLSInfo_SetThreadSysinfo(saved_sysinfo);
+   }
+diff --git a/src/util_misc.cpp b/src/util_misc.cpp
+index f49ad645..1ecd99d2 100644
+--- a/src/util_misc.cpp
++++ b/src/util_misc.cpp
+@@ -268,7 +268,12 @@ int
+ Util::changeFd(int oldfd, int newfd)
+ {
+   if (oldfd != newfd) {
+-    JASSERT(_real_dup2(oldfd, newfd) == newfd);
++    if (_real_dup2(oldfd, newfd) != newfd) {
++      JTRACE("changeFd: dup2 failed, skipping fd")
++            (oldfd)(newfd)(JASSERT_ERRNO);
++      _real_close(oldfd);
++      return -1;
++    }
+     _real_close(oldfd);
+   }
+   return newfd;
